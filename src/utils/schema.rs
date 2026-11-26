@@ -309,6 +309,7 @@ pub mod comments_extension {
             pub struct Replies<'a> {
                 #[serde(borrow)]
                 pub comment_replies_renderer: CommentRepliesRenderer<'a>,
+                pub sub_threads: Option<Vec<subthread::SubThread<'a>>>,
             }
 
             #[derive(Debug, Deserialize)]
@@ -332,6 +333,18 @@ pub mod comments_extension {
                 #[serde(borrow)]
                 pub continuation_endpoint: token::ContinuationEndpoint<'a>,
             }
+            pub mod subthread {
+                use crate::schema::comments_extension::ContinuationItem;
+                use serde::Deserialize;
+
+                #[derive(Debug, Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                pub struct SubThread<'a> {
+                    #[serde(borrow)]
+                    pub continuation: ContinuationItem<'a>,
+                }
+            }
+
             pub mod replies_header {
                 use serde::Deserialize;
                 use std::borrow::Cow;
@@ -447,6 +460,27 @@ pub mod reply {
     use serde::Deserialize;
 
     impl<'a> ReplyData<'a> {
+        pub fn extention_token(&'a self) -> Option<&'a str> {
+            let tkn = self
+                .on_response_received_endpoints
+                .iter()
+                .flat_map(|nd_pt| {
+                    nd_pt
+                        .append_continuation_items_action
+                        .continuation_items
+                        .iter()
+                })
+                .last()?
+                .continuation_item_renderer
+                .as_ref()?
+                .button
+                .button_renderer
+                .command
+                .continuation_command
+                .token
+                .as_ref();
+            Some(tkn)
+        }
         pub fn comments(&'a self) -> impl Iterator<Item = Comment<'a>> {
             self.framework_updates
                 .entity_batch_update
