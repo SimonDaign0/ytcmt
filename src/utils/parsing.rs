@@ -70,7 +70,7 @@ pub async fn writer(rx: Receiver<String>) -> JoinHandle<io::Result<()>> {
             .truncate(true)
             .open("comments.json")?;
         let mut w = BufWriter::new(file);
-        w.write_all(b"[{}")?;
+        w.write_all(b"[")?;
 
         while let Ok(data) = rx.recv() {
             w.write_all(data.as_bytes())?;

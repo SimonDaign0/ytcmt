@@ -55,9 +55,12 @@ pub async fn process_tokens(
     endpoint_url: Arc<str>,
     video_id: Arc<str>,
 ) -> Result<(), Error> {
-    let mut set = tokio::task::JoinSet::new();
-    let mut current_token = cmt_section_tkn;
     let mut current_page = 1;
+    let mut is_first = true;
+
+    let mut set = tokio::task::JoinSet::new();
+
+    let mut current_token = cmt_section_tkn;
 
     while let Some(token) = current_token.as_mut()
         && current_page <= max_pages
@@ -68,6 +71,12 @@ pub async fn process_tokens(
         let Ok(ext_data) = serde_json::from_str::<ExtensionData>(&data) else {
             break;
         };
+
+        if is_first {
+            let count = ext_data.total_comment_count().unwrap_or("undefined");
+            let _ = tx.send(format!("{{\"commentCount\": \"{}\"}}", count));
+            is_first = false;
+        }
 
         let client_cl = client.clone();
         let url_cl = Arc::clone(&endpoint_url);
