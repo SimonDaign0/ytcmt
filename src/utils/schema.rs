@@ -104,7 +104,7 @@ pub mod comments_section {
 
 pub mod comments_extension {
     use crate::schema::Comment;
-    use serde::Deserialize;
+    use serde::{Deserialize, de::IgnoredAny};
 
     impl<'a> ExtensionData<'a> {
         pub fn extention_token(&'a self) -> Option<&'a str> {
@@ -164,6 +164,33 @@ pub mod comments_extension {
                 .as_ref();
 
             Some(tkn)
+        }
+
+        //this is the declared, not necessarily the actual total
+        pub fn total_comment_count(&'a self) -> Option<&'a str> {
+            let count = self
+                .on_response_received_endpoints
+                .iter()
+                .flat_map(|nd_pt| {
+                    match nd_pt {
+                        ReceivedEndpoint::ContinuationAction {
+                            reload_continuation_items_command,
+                        } => reload_continuation_items_command,
+                        ReceivedEndpoint::AppendAction {
+                            append_continuation_items_action,
+                        } => append_continuation_items_action,
+                    }
+                    .continuation_items
+                    .iter()
+                })
+                .find_map(|it| match it {
+                    ContinuationItem::HeaderRenderer {
+                        comments_header_renderer,
+                    } => Some(&comments_header_renderer.comments_count.runs.first()?.text),
+                    _ => None,
+                })
+                .and_then(|text| Some(text.as_ref()));
+            count
         }
 
         pub fn reply_extension_tokens(&'a self) -> impl Iterator<Item = &'a str> {
@@ -257,6 +284,9 @@ pub mod comments_extension {
         ContinuationRenderer {
             #[serde(borrow)]
             continuation_item_renderer: continuation_item::CommentsItemRenderer<'a>,
+        },
+        FilterViewModel {
+            comment_filter_context_view_model: IgnoredAny,
         },
     }
 
