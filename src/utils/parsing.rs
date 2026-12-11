@@ -7,8 +7,11 @@ use std::sync::mpsc::Receiver;
 pub fn vid_id<'a>(url: &'a String) -> Option<&'a str> {
     let marker = "https://www.youtube.com/watch?v=";
     url.split_once(marker).and_then(|(_, start)| {
-        let (id, _) = start.split_once('&')?;
-        Some(id)
+        let trim = start.split_once('&');
+        match trim {
+            Some((id, _)) => Some(id),
+            None => Some(start),
+        }
     })
 }
 
