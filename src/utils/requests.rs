@@ -1,66 +1,12 @@
-use colored::Colorize;
+use crate::schema::Comment;
+use futures::stream::{FuturesUnordered, StreamExt};
+use std::sync::{Arc, mpsc::Sender};
 use wreq::Client;
-use wreq_util::Emulation;
 
-use crate::schema::{comments_container::SectionData, comments_extension::ExtensionData};
+use crate::schema::comments_extension::ExtensionData;
+use crate::schema::reply::ReplyData;
 
 use crate::error::Error;
-
-pub async fn req_comments(video_id: &str, max_pages: usize) -> Result<(), Error> {
-    let client = Client::builder().emulation(Emulation::Firefox139).build()?;
-
-    let html = get_html_page(client.clone(), video_id).await?;
-    let innertube_key = extract_innertube_key(&html).ok_or(Error::ParsingError)?;
-
-    let endpoint_url = format!(
-        "https://www.youtube.com/youtubei/v1/next?key={}",
-        innertube_key
-    );
-    let json_slice = parse_initial_data(html.as_str()).ok_or(Error::ParsingError)?;
-    let cmt_section =
-        serde_json::from_str::<SectionData>(json_slice).map_err(|_| Error::ParsingError)?;
-
-    let mut current_token = cmt_section.token().map(|s| s.to_string());
-    let mut current_page = 1;
-
-    while let Some(token) = current_token.as_mut()
-        && current_page <= max_pages
-    {
-        let data = call_endpoint(client.clone(), &endpoint_url, video_id, &token).await?;
-        let ext_data =
-            serde_json::from_str::<ExtensionData>(&data).map_err(|_| Error::ParsingError)?;
-
-        println!("{}{}", "## Page: ".red(), current_page);
-        for comment in ext_data.comments() {
-            println!(
-                "- {}{}{}{}",
-                "Author: ".red(),
-                comment.author,
-                "Comment: ".red(),
-                comment.text
-            );
-        }
-
-        let next_token = ext_data.token();
-        match next_token {
-            Some(tkn) => {
-                token.clear();
-                token.push_str(tkn);
-            }
-            None => current_token = None,
-        }
-        current_page += 1;
-    }
-
-    Ok(())
-}
-
-fn extract_innertube_key<'a>(html: &'a str) -> Option<&'a str> {
-    let key = r#"INNERTUBE_API_KEY":"#;
-    let start = html.find(key)? + key.len();
-    let len = html.get(start..)?.find('"')?;
-    html.get(start..start + len)
-}
 
 async fn call_endpoint<'a>(
     client: Client,
@@ -78,7 +24,6 @@ async fn call_endpoint<'a>(
                 "gl": "US"
             }
         },
-        "videoId": video_id,
         "continuation": token
     });
 
@@ -94,7 +39,7 @@ async fn call_endpoint<'a>(
     Ok(json)
 }
 
-async fn get_html_page(client: Client, video_id: &str) -> Result<String, Error> {
+pub async fn get_html_page(client: Client, video_id: &str) -> Result<String, Error> {
     let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
 
     let html = client.get(watch_url.as_str()).send().await?.text().await?;
@@ -102,42 +47,128 @@ async fn get_html_page(client: Client, video_id: &str) -> Result<String, Error> 
     Ok(html)
 }
 
-/// Extracts and parses `ytInitialData` from raw HTML, ignoring trailing garbage.
-fn parse_initial_data<'a>(html: &'a str) -> Option<&'a str> {
-    let obj_key = "var ytInitialData = ";
-    let brace_start = html.find(obj_key)? + obj_key.len();
+pub async fn process_tokens(
+    cmt_section_tkn: Option<String>,
+    tx: Sender<String>,
+    client: Client,
+    max_pages: usize,
+    endpoint_url: Arc<str>,
+    video_id: Arc<str>,
+) -> Result<(), Error> {
+    let mut current_page = 1;
+    let mut is_first = true;
 
-    wrap_brace(html.get(brace_start..)?)
-}
-fn wrap_brace<'a>(slice: &'a str) -> Option<&'a str> {
-    let mut brace_count = 0;
-    let mut in_string = false;
-    let mut escape = false;
+    let mut set = tokio::task::JoinSet::new();
 
-    for (i, c) in slice.char_indices() {
-        if escape {
-            escape = false;
-            continue;
+    let mut current_token = cmt_section_tkn;
+
+    while let Some(token) = current_token.as_mut()
+        && current_page <= max_pages
+    {
+        let data =
+            Arc::from(call_endpoint(client.clone(), &endpoint_url, &video_id, &token).await?);
+
+        let Ok(ext_data) = serde_json::from_str::<ExtensionData>(&data) else {
+            break;
+        };
+
+        if is_first {
+            let count = ext_data.total_comment_count().unwrap_or("undefined");
+            let _ = tx.send(format!("{{\"commentCount\": \"{}\"}}", count));
+            is_first = false;
         }
 
-        match c {
-            '\\' if in_string => {
-                escape = true;
+        let client_cl = client.clone();
+        let url_cl = Arc::clone(&endpoint_url);
+        let id_cl = Arc::clone(&video_id);
+        let data_cl = Arc::clone(&data);
+        let tx_cl = tx.clone();
+
+        set.spawn(
+            async move { process_extension_data(client_cl, url_cl, id_cl, data_cl, tx_cl) }.await,
+        );
+
+        // cleans up some handles if they finished
+        while set.try_join_next().is_some() {}
+
+        let comments = ext_data.comments();
+
+        write_batch(&tx.clone(), comments);
+
+        let next_token = ext_data.extention_token();
+        match next_token {
+            Some(tkn) => {
+                token.clear();
+                token.push_str(tkn);
             }
-            '"' => {
-                in_string = !in_string;
-            }
-            '{' if !in_string => {
-                brace_count += 1;
-            }
-            '}' if !in_string => {
-                brace_count -= 1;
-                if brace_count == 0 {
-                    return slice.get(..i + 1);
-                }
-            }
-            _ => {}
+            None => current_token = None,
+        }
+        current_page += 1;
+    }
+
+    while set.join_next().await.is_some() {}
+    Ok(())
+}
+
+fn write_batch<'a>(tx: &Sender<String>, comments: impl Iterator<Item = Comment<'a>>) {
+    let mut batch = String::new();
+
+    for comment in comments {
+        if let Ok(json) = serde_json::to_string(&comment) {
+            batch.push_str(",");
+            batch.push_str(&json);
         }
     }
-    None
+
+    if !batch.is_empty() {
+        let _ = tx.send(batch);
+    }
+}
+
+async fn process_extension_data(
+    client: Client,
+    url: Arc<str>,
+    video_id: Arc<str>,
+    data: Arc<str>,
+    tx: Sender<String>,
+) {
+    let Ok(ext_data) = serde_json::from_str::<ExtensionData>(&data) else {
+        return;
+    };
+    let mut in_flight = FuturesUnordered::new();
+
+    for tkn in ext_data.reply_extension_tokens() {
+        in_flight.push(process_reply(
+            &tx,
+            tkn.to_string(),
+            client.clone(),
+            &url,
+            &video_id,
+        ));
+    }
+
+    while let Some(next_batch) = in_flight.next().await {
+        if let Some(tkns) = next_batch {
+            for tkn in tkns {
+                in_flight.push(process_reply(&tx, tkn, client.clone(), &url, &video_id));
+            }
+        }
+    }
+}
+
+async fn process_reply<'a>(
+    tx: &Sender<String>,
+    tkn: String,
+    client: Client,
+    url: &str,
+    video_id: &str,
+) -> Option<Vec<String>> {
+    let body = call_endpoint(client.clone(), &url, &video_id, &tkn)
+        .await
+        .ok()?;
+    let reply_data = serde_json::from_str::<ReplyData<'_>>(&body).ok()?;
+
+    write_batch(&tx, reply_data.comments());
+
+    Some(reply_data.subthread_tokens())
 }
